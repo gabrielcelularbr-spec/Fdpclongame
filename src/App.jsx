@@ -1,0 +1,399 @@
+```react
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp, getApps } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, getDoc, onSnapshot } from 'firebase/firestore';
+
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'jogo-clon';
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDfMzSGjSqaA6zh_CqXLp8WDbd6HGYwsnA",
+  authDomain: "jogo-clon.firebaseapp.com",
+  projectId: "jogo-clon",
+  storageBucket: "jogo-clon.firebasestorage.app",
+  messagingSenderId: "364976544594",
+  appId: "1:364976544594:web:a2c5251bcec93b74f4b88b",
+  measurementId: "G-VC1TJGQBYP"
+};
+
+let parsedConfig = firebaseConfig;
+try {
+  if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+    const cfg = JSON.parse(__firebase_config);
+    if (cfg && cfg.apiKey) parsedConfig = cfg;
+  }
+} catch {
+  parsedConfig = firebaseConfig;
+}
+
+const isFirebaseEnabled = Boolean(parsedConfig && parsedConfig.apiKey);
+let firebaseApp = null;
+let auth = null;
+let db = null;
+
+if (isFirebaseEnabled) {
+  firebaseApp = getApps().length ? getApps()[0] : initializeApp(parsedConfig);
+  auth = getAuth(firebaseApp);
+  db = getFirestore(firebaseApp);
+}
+
+const DEFAULT_BLACK_CARDS = [
+  'O verdadeiro motivo pelo qual fui expulso do velório do meu tio foi ____.',
+  'Se a CPI do nosso grupo de WhatsApp vazasse hoje no Fantástico, o primeiro a ser preso seria por causa de ____.',
+  'O que realmente impediu a paz mundial foi ____.',
+  'Descobri que meu pai tinha uma segunda família graças a ____.',
+  'Na leitura do testamento, minha avó deixou tudo para ____.',
+  'O segredo de um casamento feliz é ignorar completamente ____.',
+  'O médico olhou meu exame com cara de pena e disse: "Isso aqui só pode ser ____."',
+  'A última coisa que eu esperava encontrar no celular do meu ex falecido era ____.',
+  'Se Deus existe mesmo, Ele definitivamente não aprovou ____.',
+  'O combo perfeito para arruinar a própria reputação em uma noite é ____ e ____.',
+  'Na minha biografia, o capítulo proibido em 12 países se chamará: "Entre ____ e ____."',
+];
+
+const DEFAULT_WHITE_CARDS = [
+  'Vender o rim pra pagar dívida de jogo',
+  'O áudio vazado do padre no grupo do bairro',
+  'Um churrasco no velório com som alto',
+  'Trair o parceiro(a) com o(a) melhor amigo(a) no mesmo dia',
+  'Um exame de DNA dando negativo pro pai e pro filho',
+  'Chorando pelado no banheiro da firma',
+  'Fingir desmaio pra não pagar a conta do bar',
+  'Mandar nude no grupo da família e fingir que foi hacker',
+  'Levar golpe do urubu do PIX e ainda tentar recuperar no Tigrinho',
+  'Ser pego no flagra pela sogra no sofá da sala',
+  'Dar de cara com o próprio chefe na saída do motel',
+  'Trocar o nome da pessoa na hora H pelo nome do(a) ex',
+];
+
+function countBlanks(text) {
+  if (!text) return 1;
+  const matches = text.match(/____/g);
+  return matches ? matches.length : 1;
+}
+
+function drawWhiteCards(deck, count, fallbackAll) {
+  let pool = [...deck];
+  const drawn = [];
+  for (let i = 0; i < count; i++) {
+    if (pool.length === 0) pool = [...fallbackAll].sort(() => Math.random() - 0.5);
+    const text = pool.pop();
+    drawn.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${i}`, text });
+  }
+  return { drawn, remainingDeck: pool };
+}
+
+function getLocalUser() {
+  try {
+    let uid = localStorage.getItem('sdp_local_uid');
+    if (!uid) {
+      uid = `local-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem('sdp_local_uid', uid);
+    }
+    return { uid };
+  } catch {
+    return { uid: `local-${Math.random().toString(36).slice(2, 10)}` };
+  }
+}
+
+const BOT_NAMES = ['Bot Caótico', 'Bot Tóxico', 'Bot Sem Noção', 'Bot do RH'];
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [nickname, setNickname] = useState('');
+  const [joinCode, setJoinCode] = useState('');
+  const [roomCode, setRoomCode] = useState('');
+  const [room, setRoom] = useState(null);
+  const [selectedCardIds, setSelectedCardIds] = useState([]);
+  const [selectedSubmissionUid, setSelectedSubmissionUid] = useState(null);
+  const [toast, setToast] = useState(null);
+
+  const showToast = useCallback((message, type = 'info') => {
+    setToast({ message, type });
+    setTimeout(() => setToast((prev) => (prev?.message === message ? null : prev)), 2600);
+  }, []);
+
+  useEffect(() => {
+    if (!isFirebaseEnabled) {
+      setUser(getLocalUser());
+      setAuthReady(true);
+      return;
+    }
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch {
+        setUser(getLocalUser());
+        setAuthReady(true);
+      }
+    };
+    initAuth();
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u || getLocalUser());
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!isFirebaseEnabled || !user || !roomCode) return;
+    const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
+    const unsub = onSnapshot(ref, (snap) => {
+      if (snap.exists()) setRoom(snap.data());
+    });
+    return () => unsub();
+  }, [user, roomCode]);
+
+  const updateRoomData = useCallback(async (code, partial) => {
+    const next = room && room.code === code ? { ...room, ...partial } : partial;
+    setRoom(next);
+    try { localStorage.setItem(`sdp_room_${code}`, JSON.stringify(next)); } catch {}
+    if (isFirebaseEnabled && user) {
+      try {
+        const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+        await setDoc(ref, partial, { merge: true });
+      } catch {}
+    }
+  }, [room, user]);
+
+  const me = useMemo(() => room?.players?.find((p) => p.uid === user?.uid) || null, [room, user]);
+  const isHost = Boolean(room && user && room.hostId === user.uid);
+  const isJudge = Boolean(room && user && room.judgeId === user.uid);
+  const blanksCount = useMemo(() => countBlanks(room?.currentBlackCard), [room?.currentBlackCard]);
+  const hasSubmitted = Boolean(room && user && room.submissions?.[user.uid]);
+
+  const shuffledSubmissions = useMemo(() => {
+    if (!room?.submissions) return [];
+    return Object.entries(room.submissions)
+      .map(([uid, cards]) => ({ uid, cards }))
+      .sort((a, b) => `${room.round}-${a.uid}`.localeCompare(`${room.round}-${b.uid}`));
+  }, [room?.submissions, room?.round]);
+
+  const handleCreateRoom = async () => {
+    if (!nickname.trim()) return showToast('Digite seu apelido!', 'error');
+    const code = Math.random().toString(36).substring(2, 6).toUpperCase();
+    const newRoom = {
+      code,
+      hostId: user.uid,
+      status: 'lobby',
+      round: 0,
+      targetScore: 5,
+      handSize: 5,
+      judgeId: user.uid,
+      currentBlackCard: '',
+      players: [{ uid: user.uid, name: nickname.trim(), score: 0, hand: [], isBot: false }],
+      submissions: {},
+      revealIndex: 0,
+      winnerInfo: null,
+    };
+    await updateRoomData(code, newRoom);
+    setRoomCode(code);
+    setRoom(newRoom);
+    showToast(`Sala ${code} criada!`, 'success');
+  };
+
+  const handleJoinRoom = async () => {
+    if (!nickname.trim()) return showToast('Digite seu apelido!', 'error');
+    const code = joinCode.trim().toUpperCase();
+    if (code.length < 4) return showToast('Código inválido.', 'error');
+    let existing = null;
+    if (isFirebaseEnabled && user) {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+      const snap = await getDoc(ref);
+      if (snap.exists()) existing = snap.data();
+    }
+    if (!existing) {
+      try { existing = JSON.parse(localStorage.getItem(`sdp_room_${code}`) || 'null'); } catch {}
+    }
+    if (!existing) return showToast('Sala não encontrada.', 'error');
+    const exists = existing.players.some((p) => p.uid === user.uid);
+    const players = exists ? existing.players : [...existing.players, { uid: user.uid, name: nickname.trim(), score: 0, hand: [], isBot: false }];
+    setRoomCode(code);
+    await updateRoomData(code, { ...existing, players });
+    showToast(`Entrou na sala ${code}!`, 'success');
+  };
+
+  const handleAddBot = async () => {
+    if (!room) return;
+    const idx = room.players.filter((p) => p.isBot).length;
+    const bot = { uid: `bot-${Date.now()}-${idx}`, name: BOT_NAMES[idx % BOT_NAMES.length], score: 0, hand: [], isBot: true };
+    await updateRoomData(room.code, { players: [...room.players, bot] });
+  };
+
+  const handleStartGame = async () => {
+    if (!room || room.players.length < 3) return showToast('Mínimo 3 jogadores (ou bots).', 'error');
+    let deckBlack = [...DEFAULT_BLACK_CARDS].sort(() => Math.random() - 0.5);
+    let deckWhite = [...DEFAULT_WHITE_CARDS].sort(() => Math.random() - 0.5);
+    const currentBlackCard = deckBlack.pop();
+    const blanks = countBlanks(currentBlackCard);
+    const judgeId = room.players[0].uid;
+    const submissions = {};
+    const players = room.players.map((p) => {
+      const { drawn, remainingDeck } = drawWhiteCards(deckWhite, 5, DEFAULT_WHITE_CARDS);
+      deckWhite = remainingDeck;
+      if (p.isBot && p.uid !== judgeId) {
+        submissions[p.uid] = drawn.slice(0, blanks).map((c) => c.text);
+        return { ...p, score: 0, hand: drawn.slice(blanks) };
+      }
+      return { ...p, score: 0, hand: drawn };
+    });
+    const status = Object.keys(submissions).length >= players.filter((p) => p.uid !== judgeId).length ? 'judging' : 'choosing';
+    setSelectedCardIds([]);
+    setSelectedSubmissionUid(null);
+    await updateRoomData(room.code, { status, round: 1, judgeId, currentBlackCard, players, submissions, revealIndex: 0, winnerInfo: null, deckBlack, deckWhite });
+  };
+
+  const handleToggleCard = (id) => {
+    if (isJudge || hasSubmitted) return;
+    setSelectedCardIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : prev.length >= blanksCount ? [...prev.slice(1), id] : [...prev, id]);
+  };
+
+  const handleSubmitCards = async () => {
+    if (!room || !me || selectedCardIds.length !== blanksCount) return;
+    const chosen = selectedCardIds.map((id) => me.hand.find((c) => c.id === id)?.text).filter(Boolean);
+    const submissions = { ...(room.submissions || {}), [user.uid]: chosen };
+    const players = room.players.map((p) => p.uid === user.uid ? { ...p, hand: p.hand.filter((c) => !selectedCardIds.includes(c.id)) } : p);
+    const status = Object.keys(submissions).length >= players.filter((p) => p.uid !== room.judgeId).length ? 'judging' : 'choosing';
+    setSelectedCardIds([]);
+    await updateRoomData(room.code, { players, submissions, status, revealIndex: 0 });
+  };
+
+  const handleNextRound = async () => {
+    if (!room) return;
+    let deckBlack = [...(room.deckBlack || [])];
+    let deckWhite = [...(room.deckWhite || [])];
+    if (!deckBlack.length) deckBlack = [...DEFAULT_BLACK_CARDS].sort(() => Math.random() - 0.5);
+    const currentBlackCard = deckBlack.pop();
+    const blanks = countBlanks(currentBlackCard);
+    const nextJudgeId = room.players[(room.players.findIndex((p) => p.uid === room.judgeId) + 1) % room.players.length].uid;
+    const submissions = {};
+    const players = room.players.map((p) => {
+      let hand = [...(p.hand || [])];
+      if (p.uid !== nextJudgeId && hand.length < 5) {
+        const { drawn, remainingDeck } = drawWhiteCards(deckWhite, 5 - hand.length, DEFAULT_WHITE_CARDS);
+        hand = [...hand, ...drawn];
+        deckWhite = remainingDeck;
+      }
+      if (p.isBot && p.uid !== nextJudgeId) {
+        submissions[p.uid] = hand.slice(0, blanks).map((c) => c.text);
+        hand = hand.slice(blanks);
+      }
+      return { ...p, hand };
+    });
+    const status = Object.keys(submissions).length >= players.filter((p) => p.uid !== nextJudgeId).length ? 'judging' : 'choosing';
+    setSelectedCardIds([]);
+    setSelectedSubmissionUid(null);
+    await updateRoomData(room.code, { status, round: (room.round || 1) + 1, judgeId: nextJudgeId, currentBlackCard, players, submissions, revealIndex: 0, winnerInfo: null, deckBlack, deckWhite });
+  };
+
+  if (!authReady) return <div className="min-h-screen bg-neutral-950 text-white flex items-center justify-center">Carregando...</div>;
+
+  return (
+    <div className="min-h-screen bg-neutral-950 text-white p-4 max-w-md mx-auto flex flex-col gap-4">
+      {toast && <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-yellow-400 text-black text-xs font-black px-4 py-2 rounded-full">{toast.message}</div>}
+
+      {!room ? (
+        <div className="m-auto w-full bg-neutral-900 border border-neutral-800 rounded-3xl p-5 space-y-4">
+          <div className="text-center">
+            <h1 className="text-4xl font-black">S.D.P.</h1>
+            <p className="text-xs text-neutral-400">{isFirebaseEnabled ? '🟢 Online' : '🟡 Local'}</p>
+          </div>
+          <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder="Seu apelido" className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-4 py-3 text-sm font-bold" />
+          <button onClick={handleCreateRoom} className="w-full bg-yellow-400 text-black font-black py-3.5 rounded-xl text-sm">Criar Nova Sala</button>
+          <div className="flex gap-2">
+            <input value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="CÓDIGO" maxLength={4} className="w-28 text-center bg-neutral-950 border border-neutral-700 rounded-xl px-3 py-3 text-sm font-black" />
+            <button onClick={handleJoinRoom} className="flex-1 bg-neutral-800 text-white font-black py-3 rounded-xl text-sm">Entrar</button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="flex items-center justify-between bg-neutral-900 border border-neutral-800 rounded-2xl px-4 py-2.5">
+            <span className="font-black text-yellow-400">Sala {room.code}</span>
+            <span className="text-xs font-bold">Rodada {room.round || '-'}</span>
+            <button onClick={() => { setRoom(null); setRoomCode(''); }} className="text-xs text-neutral-400">Sair</button>
+          </div>
+
+          {room.status === 'lobby' && (
+            <div className="space-y-3">
+              <div className="flex justify-between items-center">
+                <h2 className="text-sm font-black">Jogadores ({room.players.length})</h2>
+                {isHost && <button onClick={handleAddBot} className="text-xs bg-neutral-800 text-yellow-400 px-3 py-1 rounded-full font-black">+ Bot</button>}
+              </div>
+              {room.players.map((p) => (
+                <div key={p.uid} className="bg-neutral-900 rounded-xl px-4 py-2.5 text-sm font-bold flex justify-between">
+                  <span>{p.name}</span>
+                  {p.uid === room.hostId && <span className="text-yellow-400 text-xs">HOST</span>}
+                </div>
+              ))}
+              {isHost && <button onClick={handleStartGame} className="w-full bg-yellow-400 text-black font-black py-4 rounded-2xl">Iniciar Partida</button>}
+            </div>
+          )}
+
+          {room.status !== 'lobby' && (
+            <>
+              <div className="bg-black border-2 border-neutral-700 rounded-3xl p-5 space-y-2">
+                <p className="text-[10px] font-black uppercase text-yellow-400">{isJudge ? 'Você é o Juiz' : `Escolha ${blanksCount}`}</p>
+                <p className="text-lg font-black">{room.currentBlackCard}</p>
+              </div>
+
+              {room.status === 'choosing' && !isJudge && !hasSubmitted && (
+                <div className="space-y-3">
+                  <div className="flex gap-3 overflow-x-auto pb-2">
+                    {(me?.hand || []).map((card) => (
+                      <button key={card.id} onClick={() => handleToggleCard(card.id)} className={`shrink-0 w-40 min-h-[160px] bg-white text-black rounded-2xl p-3 text-left font-black text-sm border-4 ${selectedCardIds.includes(card.id) ? 'border-yellow-400' : 'border-neutral-200'}`}>
+                        {card.text}
+                      </button>
+                    ))}
+                  </div>
+                  <button onClick={handleSubmitCards} disabled={selectedCardIds.length !== blanksCount} className="w-full bg-yellow-400 disabled:bg-neutral-800 text-black font-black py-3.5 rounded-2xl">
+                    Enviar ({selectedCardIds.length}/{blanksCount})
+                  </button>
+                </div>
+              )}
+
+              {room.status === 'judging' && shuffledSubmissions[room.revealIndex || 0] && (
+                <div className="space-y-3">
+                  <div className="bg-white text-black rounded-3xl p-6 font-black text-xl">
+                    {shuffledSubmissions[room.revealIndex || 0].cards.join(' / ')}
+                  </div>
+                  {isJudge && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <button onClick={() => updateRoomData(room.code, { revealIndex: Math.max(0, (room.revealIndex || 0) - 1) })} className="bg-neutral-800 py-3 rounded-xl font-black">← Anterior</button>
+                      <button onClick={() => updateRoomData(room.code, { revealIndex: Math.min(shuffledSubmissions.length - 1, (room.revealIndex || 0) + 1) })} className="bg-neutral-800 py-3 rounded-xl font-black">Próxima →</button>
+                      <button onClick={async () => {
+                        const sub = shuffledSubmissions[room.revealIndex || 0];
+                        setSelectedSubmissionUid(sub.uid);
+                        const winner = room.players.find((p) => p.uid === sub.uid);
+                        const players = room.players.map((p) => p.uid === sub.uid ? { ...p, score: (p.score || 0) + 1 } : p);
+                        const over = ((winner?.score || 0) + 1) >= (room.targetScore || 5);
+                        await updateRoomData(room.code, { players, status: over ? 'game_over' : 'round_end', winnerInfo: { uid: winner.uid, name: winner.name, cards: sub.cards } });
+                      }} className="col-span-2 bg-yellow-400 text-black py-3.5 rounded-xl font-black">Eleger esta carta</button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(room.status === 'round_end' || room.status === 'game_over') && (
+                <div className="bg-neutral-900 border border-yellow-400 rounded-3xl p-5 text-center space-y-3">
+                  <p className="text-xs font-black text-yellow-400">{room.status === 'game_over' ? 'Campeão!' : 'Ponto da Rodada'}</p>
+                  <p className="text-2xl font-black">{room.winnerInfo?.name}</p>
+                  {isHost && (
+                    <button onClick={room.status === 'game_over' ? handleStartGame : handleNextRound} className="w-full bg-yellow-400 text-black font-black py-3.5 rounded-2xl">
+                      {room.status === 'game_over' ? 'Jogar Novamente' : 'Próxima Rodada →'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+```
