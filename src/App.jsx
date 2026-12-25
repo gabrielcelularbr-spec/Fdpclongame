@@ -44,6 +44,16 @@ function countBlanks(text) {
   return matches ? matches.length : 1;
 }
 
+// embaralhamento uniforme (o sort com Math.random favorecia sempre as mesmas cartas)
+function shuffle(list) {
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
 const MAX_PLAYERS = 8; // 40 cartas brancas / 5 por mão
 
 // inUse = textos que já estão na mão de alguém ou na mesa
@@ -51,7 +61,7 @@ function drawWhiteCards(deck, count, allCards, inUse) {
   let pool = [...deck];
   const drawn = [];
   for (let i = 0; i < count; i++) {
-    if (pool.length === 0) pool = allCards.filter((t) => !inUse.has(t)).sort(() => Math.random() - 0.5);
+    if (pool.length === 0) pool = shuffle(allCards.filter((t) => !inUse.has(t)));
     if (pool.length === 0) break;
     const text = pool.pop();
     inUse.add(text);
@@ -317,8 +327,9 @@ export default function App() {
 
   const handleStartGame = async () => {
     if (!room || room.players.length < 3) return showToast('Mínimo 3 jogadores (ou bots).', 'error');
-    let deckBlack = [...DEFAULT_BLACK_CARDS].sort(() => Math.random() - 0.5);
-    let deckWhite = [...DEFAULT_WHITE_CARDS].sort(() => Math.random() - 0.5);
+    // o baralho continua entre partidas: carta que já saiu não volta até acabar
+    let deckBlack = room.deckBlack?.length ? [...room.deckBlack] : shuffle(DEFAULT_BLACK_CARDS);
+    let deckWhite = room.deckWhite ? [...room.deckWhite] : shuffle(DEFAULT_WHITE_CARDS);
     const currentBlackCard = deckBlack.pop();
     const blanks = countBlanks(currentBlackCard);
     const judgeId = room.players[0].uid;
@@ -371,7 +382,7 @@ export default function App() {
     if (!room) return;
     let deckBlack = [...(room.deckBlack || [])];
     let deckWhite = [...(room.deckWhite || [])];
-    if (!deckBlack.length) deckBlack = [...DEFAULT_BLACK_CARDS].sort(() => Math.random() - 0.5);
+    if (!deckBlack.length) deckBlack = shuffle(DEFAULT_BLACK_CARDS);
     const currentBlackCard = deckBlack.pop();
     const blanks = countBlanks(currentBlackCard);
     // só pessoas podem ser juiz (bot como juiz travava a partida)
