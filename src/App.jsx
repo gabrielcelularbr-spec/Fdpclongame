@@ -1,4 +1,3 @@
-```react
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
@@ -396,4 +395,3 @@ export default function App() {
     </div>
   );
 }
-```
