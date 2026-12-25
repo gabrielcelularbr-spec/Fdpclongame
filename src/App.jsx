@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, doc, setDoc, getDoc, onSnapshot } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { DEFAULT_BLACK_CARDS, DEFAULT_WHITE_CARDS } from './data/cards';
 
-const appId = typeof __app_id !== 'undefined' ? __app_id : 'jogo-clon';
+// Caminho fixo do banco usado por este projeto.
+const appId = 'jogo-clon';
 
 const firebaseConfig = {
   apiKey: "AIzaSyDfMzSGjSqaA6zh_CqXLp8WDbd6HGYwsnA",
@@ -54,24 +55,12 @@ function drawWhiteCards(deck, count, fallbackAll) {
   return { drawn, remainingDeck: pool };
 }
 
-function getLocalUser() {
-  try {
-    let uid = localStorage.getItem('sdp_local_uid');
-    if (!uid) {
-      uid = `local-${Math.random().toString(36).slice(2, 10)}`;
-      localStorage.setItem('sdp_local_uid', uid);
-    }
-    return { uid };
-  } catch {
-    return { uid: `local-${Math.random().toString(36).slice(2, 10)}` };
-  }
-}
-
 const BOT_NAMES = ['Bot Caótico', 'Bot Tóxico', 'Bot Sem Noção', 'Bot do RH'];
 
 export default function App() {
   const [user, setUser] = useState(null);
   const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState('');
   const [nickname, setNickname] = useState('');
   const [joinCode, setJoinCode] = useState('');
   const [roomCode, setRoomCode] = useState('');
@@ -82,30 +71,39 @@ export default function App() {
 
   const showToast = useCallback((message, type = 'info') => {
     setToast({ message, type });
-    setTimeout(() => setToast((prev) => (prev?.message === message ? null : prev)), 2600);
+    setTimeout(() => setToast((prev) => (prev?.message === message ? null : prev)), type === 'error' ? 7000 : 2600);
   }, []);
 
   useEffect(() => {
-    if (!isFirebaseEnabled) {
-      setUser(getLocalUser());
+    if (!isFirebaseEnabled || !auth) {
+      setAuthError('A configuração do Firebase não foi encontrada.');
       setAuthReady(true);
       return;
     }
-    const initAuth = async () => {
+    let signingIn = false;
+    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (firebaseUser) {
+        setUser(firebaseUser);
+        setAuthError('');
+        setAuthReady(true);
+        return;
+      }
+      if (signingIn) return;
+      signingIn = true;
       try {
         if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
           await signInWithCustomToken(auth, __initial_auth_token);
         } else {
           await signInAnonymously(auth);
         }
-      } catch {
-        setUser(getLocalUser());
+      } catch (error) {
+        setUser(null);
+        setAuthError(`Não foi possível autenticar no Firebase: ${error?.message || 'erro desconhecido'}`);
         setAuthReady(true);
       }
-    };
-    initAuth();
-    const unsub = onAuthStateChanged(auth, (u) => {
-      setUser(u || getLocalUser());
+    }, (error) => {
+      setUser(null);
+      setAuthError(`Falha na autenticação: ${error?.message || 'erro desconhecido'}`);
       setAuthReady(true);
     });
     return () => unsub();
@@ -116,21 +114,32 @@ export default function App() {
     const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
     const unsub = onSnapshot(ref, (snap) => {
       if (snap.exists()) setRoom(snap.data());
+    }, (error) => {
+      showToast(`Erro ao atualizar a sala: ${error?.message || 'verifique as permissões do Firestore'}`, 'error');
     });
     return () => unsub();
-  }, [user, roomCode]);
+  }, [user, roomCode, showToast]);
 
   const updateRoomData = useCallback(async (code, partial) => {
-    const next = room && room.code === code ? { ...room, ...partial } : partial;
-    setRoom(next);
-    try { localStorage.setItem(`sdp_room_${code}`, JSON.stringify(next)); } catch {}
-    if (isFirebaseEnabled && user) {
-      try {
-        const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
-        await setDoc(ref, partial, { merge: true });
-      } catch {}
+    if (!isFirebaseEnabled || !db) {
+      showToast('Firebase não está configurado neste projeto.', 'error');
+      return false;
     }
-  }, [room, user]);
+    if (!user) {
+      showToast(authError || 'Aguarde a conexão com o Firebase e tente novamente.', 'error');
+      return false;
+    }
+    try {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+      await setDoc(ref, partial, { merge: true });
+      setRoom((current) => current && current.code === code ? { ...current, ...partial } : { ...partial });
+      return true;
+    } catch (error) {
+      const detail = error?.code ? `${error.code}: ` : '';
+      showToast(`Não foi possível salvar no servidor. ${detail}${error?.message || 'Confira as regras do Firestore.'}`, 'error');
+      return false;
+    }
+  }, [user, authError, showToast]);
 
   const me = useMemo(() => room?.players?.find((p) => p.uid === user?.uid) || null, [room, user]);
   const isHost = Boolean(room && user && room.hostId === user.uid);
@@ -146,6 +155,7 @@ export default function App() {
   }, [room?.submissions, room?.round]);
 
   const handleCreateRoom = async () => {
+    if (!user) return showToast(authError || 'Sem conexão com o Firebase. Não é possível criar sala.', 'error');
     if (!nickname.trim()) return showToast('Digite seu apelido!', 'error');
     const code = Math.random().toString(36).substring(2, 6).toUpperCase();
     const newRoom = {
@@ -162,31 +172,40 @@ export default function App() {
       revealIndex: 0,
       winnerInfo: null,
     };
-    await updateRoomData(code, newRoom);
+    const saved = await updateRoomData(code, newRoom);
+    if (!saved) return;
     setRoomCode(code);
     setRoom(newRoom);
     showToast(`Sala ${code} criada!`, 'success');
   };
 
   const handleJoinRoom = async () => {
+    if (!user) return showToast(authError || 'Sem conexão com o Firebase. Não é possível entrar.', 'error');
     if (!nickname.trim()) return showToast('Digite seu apelido!', 'error');
     const code = joinCode.trim().toUpperCase();
     if (code.length < 4) return showToast('Código inválido.', 'error');
-    let existing = null;
-    if (isFirebaseEnabled && user) {
+    try {
       const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
-      const snap = await getDoc(ref);
-      if (snap.exists()) existing = snap.data();
+      let joinedRoom = null;
+      await runTransaction(db, async (transaction) => {
+        const snap = await transaction.get(ref);
+        if (!snap.exists()) throw new Error('Sala não encontrada. Confira o código.');
+        const existing = snap.data();
+        const currentPlayers = Array.isArray(existing.players) ? existing.players : [];
+        const alreadyInRoom = currentPlayers.some((player) => player.uid === user.uid);
+        const players = alreadyInRoom ? currentPlayers : [
+          ...currentPlayers,
+          { uid: user.uid, name: nickname.trim(), score: 0, hand: [], isBot: false }
+        ];
+        if (!alreadyInRoom) transaction.update(ref, { players });
+        joinedRoom = { ...existing, players };
+      });
+      setRoom(joinedRoom);
+      setRoomCode(code);
+      showToast(`Entrou na sala ${code}!`, 'success');
+    } catch (error) {
+      showToast(error?.message || 'Não foi possível entrar. Verifique o código e as permissões do Firestore.', 'error');
     }
-    if (!existing) {
-      try { existing = JSON.parse(localStorage.getItem(`sdp_room_${code}`) || 'null'); } catch {}
-    }
-    if (!existing) return showToast('Sala não encontrada.', 'error');
-    const exists = existing.players.some((p) => p.uid === user.uid);
-    const players = exists ? existing.players : [...existing.players, { uid: user.uid, name: nickname.trim(), score: 0, hand: [], isBot: false }];
-    setRoomCode(code);
-    await updateRoomData(code, { ...existing, players });
-    showToast(`Entrou na sala ${code}!`, 'success');
   };
 
   const handleAddBot = async () => {
@@ -266,19 +285,20 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-neutral-950 text-white p-4 max-w-md mx-auto flex flex-col gap-4">
-      {toast && <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-yellow-400 text-black text-xs font-black px-4 py-2 rounded-full">{toast.message}</div>}
+      {toast && <div className={`fixed top-4 left-1/2 -translate-x-1/2 z-50 ${toast.type === 'error' ? 'bg-red-600 text-white' : 'bg-yellow-400 text-black'} text-xs font-black px-4 py-2 rounded-full`}>{toast.message}</div>}
 
       {!room ? (
         <div className="m-auto w-full bg-neutral-900 border border-neutral-800 rounded-3xl p-5 space-y-4">
           <div className="text-center">
             <h1 className="text-4xl font-black">S.D.P.</h1>
-            <p className="text-xs text-neutral-400">{isFirebaseEnabled ? '🟢 Online' : '🟡 Local'}</p>
+            <p className="text-xs text-neutral-400">{user ? '🟢 Conectado' : '🔴 Sem conexão'}</p>
+            {authError && <p className="text-xs text-red-300 break-words">{authError}</p>}
           </div>
           <input value={nickname} onChange={(e) => setNickname(e.target.value)} placeholder="Seu apelido" className="w-full bg-neutral-950 border border-neutral-700 rounded-xl px-4 py-3 text-sm font-bold" />
-          <button onClick={handleCreateRoom} className="w-full bg-yellow-400 text-black font-black py-3.5 rounded-xl text-sm">Criar Nova Sala</button>
+          <button onClick={handleCreateRoom} disabled={!user} className="w-full disabled:opacity-40 bg-yellow-400 text-black font-black py-3.5 rounded-xl text-sm">Criar Nova Sala</button>
           <div className="flex gap-2">
             <input value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="CÓDIGO" maxLength={4} className="w-28 text-center bg-neutral-950 border border-neutral-700 rounded-xl px-3 py-3 text-sm font-black" />
-            <button onClick={handleJoinRoom} className="flex-1 bg-neutral-800 text-white font-black py-3 rounded-xl text-sm">Entrar</button>
+            <button onClick={handleJoinRoom} disabled={!user} className="flex-1 disabled:opacity-40 bg-neutral-800 text-white font-black py-3 rounded-xl text-sm">Entrar</button>
           </div>
         </div>
       ) : (
