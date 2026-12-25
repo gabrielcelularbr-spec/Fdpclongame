@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, doc, setDoc, updateDoc, onSnapshot, runTransaction } from 'firebase/firestore';
@@ -54,6 +54,29 @@ function shuffle(list) {
   return out;
 }
 
+// cada aparelho guarda o que já saiu (da mais antiga para a mais recente), mesmo entre salas
+function readHistory(key) {
+  try {
+    const list = JSON.parse(localStorage.getItem(key));
+    return Array.isArray(list) ? list : [];
+  } catch { return []; }
+}
+function remember(key, texts) {
+  if (!texts.length) return;
+  try {
+    const list = readHistory(key).filter((t) => !texts.includes(t));
+    localStorage.setItem(key, JSON.stringify([...list, ...texts].slice(-600)));
+  } catch { /* navegador sem armazenamento */ }
+}
+// pop() tira do fim: primeiro as inéditas, depois as que saíram há mais tempo
+function buildDeck(cards, key) {
+  const history = readHistory(key);
+  const seen = history.filter((t) => cards.includes(t)).reverse();
+  return [...seen, ...shuffle(cards.filter((t) => !history.includes(t)))];
+}
+const WHITE_HISTORY = 'sdp-brancas';
+const BLACK_HISTORY = 'sdp-pretas';
+
 const MAX_PLAYERS = 8; // 40 cartas brancas / 5 por mão
 
 // inUse = textos que já estão na mão de alguém ou na mesa
@@ -61,7 +84,7 @@ function drawWhiteCards(deck, count, allCards, inUse) {
   let pool = [...deck];
   const drawn = [];
   for (let i = 0; i < count; i++) {
-    if (pool.length === 0) pool = shuffle(allCards.filter((t) => !inUse.has(t)));
+    if (pool.length === 0) pool = buildDeck(allCards.filter((t) => !inUse.has(t)), WHITE_HISTORY);
     if (pool.length === 0) break;
     const text = pool.pop();
     inUse.add(text);
@@ -194,6 +217,18 @@ export default function App() {
     const saved = readRoomCode();
     if (saved) setRoomCode(saved);
   }, [user]);
+
+  const recorded = useRef(new Set());
+  useEffect(() => {
+    if (!room || room.status === 'lobby') return;
+    const fresh = (id) => !recorded.current.has(id) && Boolean(recorded.current.add(id));
+    const white = room.players.flatMap((p) => p.hand || []).filter((c) => fresh(c.id)).map((c) => c.text);
+    room.players.filter((p) => p.isBot).forEach((p) => {
+      (room.submissions?.[p.uid] || []).forEach((t) => { if (fresh(`${room.code}-${room.round}-${t}`)) white.push(t); });
+    });
+    remember(WHITE_HISTORY, white);
+    if (room.currentBlackCard && fresh(`${room.code}-${room.round}-p-${room.currentBlackCard}`)) remember(BLACK_HISTORY, [room.currentBlackCard]);
+  }, [room]);
 
   const updateRoomData = useCallback(async (code, partial) => {
     if (!isFirebaseEnabled || !db) {
@@ -328,8 +363,8 @@ export default function App() {
   const handleStartGame = async () => {
     if (!room || room.players.length < 3) return showToast('Mínimo 3 jogadores (ou bots).', 'error');
     // o baralho continua entre partidas: carta que já saiu não volta até acabar
-    let deckBlack = room.deckBlack?.length ? [...room.deckBlack] : shuffle(DEFAULT_BLACK_CARDS);
-    let deckWhite = room.deckWhite ? [...room.deckWhite] : shuffle(DEFAULT_WHITE_CARDS);
+    let deckBlack = room.deckBlack?.length ? [...room.deckBlack] : buildDeck(DEFAULT_BLACK_CARDS, BLACK_HISTORY);
+    let deckWhite = room.deckWhite ? [...room.deckWhite] : buildDeck(DEFAULT_WHITE_CARDS, WHITE_HISTORY);
     const currentBlackCard = deckBlack.pop();
     const blanks = countBlanks(currentBlackCard);
     const judgeId = room.players[0].uid;
@@ -382,7 +417,7 @@ export default function App() {
     if (!room) return;
     let deckBlack = [...(room.deckBlack || [])];
     let deckWhite = [...(room.deckWhite || [])];
-    if (!deckBlack.length) deckBlack = shuffle(DEFAULT_BLACK_CARDS);
+    if (!deckBlack.length) deckBlack = buildDeck(DEFAULT_BLACK_CARDS, BLACK_HISTORY);
     const currentBlackCard = deckBlack.pop();
     const blanks = countBlanks(currentBlackCard);
     // só pessoas podem ser juiz (bot como juiz travava a partida)
