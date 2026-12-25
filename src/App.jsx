@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, doc, setDoc, onSnapshot, runTransaction } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, updateDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { DEFAULT_BLACK_CARDS, DEFAULT_WHITE_CARDS } from './data/cards';
 
 // Caminho fixo do banco usado por este projeto.
@@ -44,15 +44,66 @@ function countBlanks(text) {
   return matches ? matches.length : 1;
 }
 
-function drawWhiteCards(deck, count, fallbackAll) {
+const MAX_PLAYERS = 8; // 40 cartas brancas / 5 por mão
+
+// inUse = textos que já estão na mão de alguém ou na mesa
+function drawWhiteCards(deck, count, allCards, inUse) {
   let pool = [...deck];
   const drawn = [];
   for (let i = 0; i < count; i++) {
-    if (pool.length === 0) pool = [...fallbackAll].sort(() => Math.random() - 0.5);
+    if (pool.length === 0) pool = allCards.filter((t) => !inUse.has(t)).sort(() => Math.random() - 0.5);
+    if (pool.length === 0) break;
     const text = pool.pop();
+    inUse.add(text);
     drawn.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${i}`, text });
   }
   return { drawn, remainingDeck: pool };
+}
+
+// ordem das respostas muda a cada rodada, para o juiz não descobrir o autor
+function hashText(text) {
+  let h = 2166136261;
+  for (const c of text) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
+  return h >>> 0;
+}
+
+const SAVED_ROOM_KEY = 'sdp-sala';
+function saveRoomCode(code) {
+  try {
+    if (code) localStorage.setItem(SAVED_ROOM_KEY, code);
+    else localStorage.removeItem(SAVED_ROOM_KEY);
+  } catch { /* navegador sem armazenamento */ }
+}
+function readRoomCode() {
+  try { return localStorage.getItem(SAVED_ROOM_KEY) || ''; } catch { return ''; }
+}
+
+// devolve a sala sem o jogador, ajustando dono, juiz e andamento da rodada
+function removePlayer(room, uid) {
+  let players = room.players.filter((p) => p.uid !== uid);
+  const humans = players.filter((p) => !p.isBot);
+  const submissions = { ...(room.submissions || {}) };
+  delete submissions[uid];
+  let { hostId, judgeId, status } = room;
+  if (hostId === uid && humans.length) hostId = humans[0].uid;
+  if (status !== 'lobby' && (players.length < 3 || !humans.length)) {
+    return { players, hostId, judgeId: hostId, status: 'lobby', round: 0, submissions: {}, currentBlackCard: '', revealIndex: 0, winnerInfo: null };
+  }
+  if (judgeId === uid && humans.length) {
+    const oldIndex = room.players.findIndex((p) => p.uid === uid);
+    const after = [...room.players.slice(oldIndex + 1), ...room.players.slice(0, oldIndex)];
+    judgeId = after.find((p) => !p.isBot).uid;
+    // o novo juiz recebe de volta as cartas que já tinha enviado
+    if ((status === 'choosing' || status === 'judging') && submissions[judgeId]) {
+      const back = submissions[judgeId].map((text, i) => ({ id: `volta-${Date.now()}-${i}`, text }));
+      players = players.map((p) => p.uid === judgeId ? { ...p, hand: [...p.hand, ...back] } : p);
+      delete submissions[judgeId];
+    }
+  }
+  if (status === 'choosing' || status === 'judging') {
+    status = players.every((p) => p.uid === judgeId || submissions[p.uid]) ? 'judging' : 'choosing';
+  }
+  return { players, hostId, judgeId, status, submissions, revealIndex: 0 };
 }
 
 const BOT_NAMES = ['Bot Caótico', 'Bot Tóxico', 'Bot Sem Noção', 'Bot do RH'];
@@ -113,12 +164,26 @@ export default function App() {
     if (!isFirebaseEnabled || !user || !roomCode) return;
     const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', roomCode);
     const unsub = onSnapshot(ref, (snap) => {
-      if (snap.exists()) setRoom(snap.data());
+      const data = snap.exists() ? snap.data() : null;
+      if (data?.players?.some((p) => p.uid === user.uid)) {
+        setRoom(data);
+        return;
+      }
+      saveRoomCode('');
+      setRoom(null);
+      setRoomCode('');
+      showToast('Você não está mais nessa sala.', 'error');
     }, (error) => {
       showToast(`Erro ao atualizar a sala: ${error?.message || 'verifique as permissões do Firestore'}`, 'error');
     });
     return () => unsub();
   }, [user, roomCode, showToast]);
+
+  useEffect(() => {
+    if (!user) return;
+    const saved = readRoomCode();
+    if (saved) setRoomCode(saved);
+  }, [user]);
 
   const updateRoomData = useCallback(async (code, partial) => {
     if (!isFirebaseEnabled || !db) {
@@ -131,7 +196,9 @@ export default function App() {
     }
     try {
       const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
-      await setDoc(ref, partial, { merge: true });
+      // sala nova: cria; sala existente: substitui os campos (merge mantinha respostas antigas)
+      if (partial.hostId) await setDoc(ref, partial);
+      else await updateDoc(ref, partial);
       setRoom((current) => current && current.code === code ? { ...current, ...partial } : { ...partial });
       return true;
     } catch (error) {
@@ -151,7 +218,7 @@ export default function App() {
     if (!room?.submissions) return [];
     return Object.entries(room.submissions)
       .map(([uid, cards]) => ({ uid, cards }))
-      .sort((a, b) => `${room.round}-${a.uid}`.localeCompare(`${room.round}-${b.uid}`));
+      .sort((a, b) => hashText(`${a.uid}-${room.round}`) - hashText(`${b.uid}-${room.round}`));
   }, [room?.submissions, room?.round]);
 
   const handleCreateRoom = async () => {
@@ -174,6 +241,7 @@ export default function App() {
     };
     const saved = await updateRoomData(code, newRoom);
     if (!saved) return;
+    saveRoomCode(code);
     setRoomCode(code);
     setRoom(newRoom);
     showToast(`Sala ${code} criada!`, 'success');
@@ -197,9 +265,12 @@ export default function App() {
           ...currentPlayers,
           { uid: user.uid, name: nickname.trim(), score: 0, hand: [], isBot: false }
         ];
+        if (!alreadyInRoom && existing.status !== 'lobby') throw new Error('A partida já começou.');
+        if (!alreadyInRoom && currentPlayers.length >= MAX_PLAYERS) throw new Error('A sala está cheia.');
         if (!alreadyInRoom) transaction.update(ref, { players });
         joinedRoom = { ...existing, players };
       });
+      saveRoomCode(code);
       setRoom(joinedRoom);
       setRoomCode(code);
       showToast(`Entrou na sala ${code}!`, 'success');
@@ -210,9 +281,38 @@ export default function App() {
 
   const handleAddBot = async () => {
     if (!room) return;
+    if (room.players.length >= MAX_PLAYERS) return showToast('A sala está cheia.', 'error');
     const idx = room.players.filter((p) => p.isBot).length;
     const bot = { uid: `bot-${Date.now()}-${idx}`, name: BOT_NAMES[idx % BOT_NAMES.length], score: 0, hand: [], isBot: true };
     await updateRoomData(room.code, { players: [...room.players, bot] });
+  };
+
+  const removeFromRoom = async (code, uid) => {
+    try {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', code);
+      await runTransaction(db, async (transaction) => {
+        const snap = await transaction.get(ref);
+        const current = snap.data();
+        if (!current?.players?.some((p) => p.uid === uid)) return;
+        transaction.update(ref, removePlayer(current, uid));
+      });
+    } catch (error) {
+      showToast(`Não foi possível remover: ${error?.message || 'tente novamente'}`, 'error');
+    }
+  };
+
+  const handleLeave = async () => {
+    const code = room.code;
+    saveRoomCode('');
+    setRoom(null);
+    setRoomCode('');
+    setSelectedCardIds([]);
+    await removeFromRoom(code, user.uid);
+  };
+
+  const handleKick = async (player) => {
+    if (!window.confirm(`Remover ${player.name} da sala?`)) return;
+    await removeFromRoom(room.code, player.uid);
   };
 
   const handleStartGame = async () => {
@@ -223,8 +323,9 @@ export default function App() {
     const blanks = countBlanks(currentBlackCard);
     const judgeId = room.players[0].uid;
     const submissions = {};
+    const inUse = new Set();
     const players = room.players.map((p) => {
-      const { drawn, remainingDeck } = drawWhiteCards(deckWhite, 5, DEFAULT_WHITE_CARDS);
+      const { drawn, remainingDeck } = drawWhiteCards(deckWhite, 5, DEFAULT_WHITE_CARDS, inUse);
       deckWhite = remainingDeck;
       if (p.isBot && p.uid !== judgeId) {
         submissions[p.uid] = drawn.slice(0, blanks).map((c) => c.text);
@@ -245,12 +346,25 @@ export default function App() {
 
   const handleSubmitCards = async () => {
     if (!room || !me || selectedCardIds.length !== blanksCount) return;
-    const chosen = selectedCardIds.map((id) => me.hand.find((c) => c.id === id)?.text).filter(Boolean);
-    const submissions = { ...(room.submissions || {}), [user.uid]: chosen };
-    const players = room.players.map((p) => p.uid === user.uid ? { ...p, hand: p.hand.filter((c) => !selectedCardIds.includes(c.id)) } : p);
-    const status = Object.keys(submissions).length >= players.filter((p) => p.uid !== room.judgeId).length ? 'judging' : 'choosing';
-    setSelectedCardIds([]);
-    await updateRoomData(room.code, { players, submissions, status, revealIndex: 0 });
+    const picked = [...selectedCardIds];
+    try {
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'rooms', room.code);
+      await runTransaction(db, async (transaction) => {
+        const snap = await transaction.get(ref);
+        const current = snap.data();
+        if (!current || current.status !== 'choosing' || current.submissions?.[user.uid]) return;
+        const hand = current.players.find((p) => p.uid === user.uid)?.hand || [];
+        const chosen = picked.map((id) => hand.find((c) => c.id === id)?.text).filter(Boolean);
+        if (chosen.length !== picked.length) return;
+        const submissions = { ...(current.submissions || {}), [user.uid]: chosen };
+        const players = current.players.map((p) => p.uid === user.uid ? { ...p, hand: p.hand.filter((c) => !picked.includes(c.id)) } : p);
+        const status = Object.keys(submissions).length >= players.filter((p) => p.uid !== current.judgeId).length ? 'judging' : 'choosing';
+        transaction.update(ref, { players, submissions, status, revealIndex: 0 });
+      });
+      setSelectedCardIds([]);
+    } catch (error) {
+      showToast(`Não foi possível enviar: ${error?.message || 'tente novamente'}`, 'error');
+    }
   };
 
   const handleNextRound = async () => {
@@ -260,12 +374,15 @@ export default function App() {
     if (!deckBlack.length) deckBlack = [...DEFAULT_BLACK_CARDS].sort(() => Math.random() - 0.5);
     const currentBlackCard = deckBlack.pop();
     const blanks = countBlanks(currentBlackCard);
-    const nextJudgeId = room.players[(room.players.findIndex((p) => p.uid === room.judgeId) + 1) % room.players.length].uid;
+    // só pessoas podem ser juiz (bot como juiz travava a partida)
+    const humans = room.players.filter((p) => !p.isBot);
+    const nextJudgeId = humans[(humans.findIndex((p) => p.uid === room.judgeId) + 1) % humans.length].uid;
+    const inUse = new Set(room.players.flatMap((p) => (p.hand || []).map((c) => c.text)));
     const submissions = {};
     const players = room.players.map((p) => {
       let hand = [...(p.hand || [])];
       if (p.uid !== nextJudgeId && hand.length < 5) {
-        const { drawn, remainingDeck } = drawWhiteCards(deckWhite, 5 - hand.length, DEFAULT_WHITE_CARDS);
+        const { drawn, remainingDeck } = drawWhiteCards(deckWhite, 5 - hand.length, DEFAULT_WHITE_CARDS, inUse);
         hand = [...hand, ...drawn];
         deckWhite = remainingDeck;
       }
@@ -306,7 +423,7 @@ export default function App() {
           <div className="flex items-center justify-between bg-neutral-900 border border-neutral-800 rounded-2xl px-4 py-2.5">
             <span className="font-black text-yellow-400">Sala {room.code}</span>
             <span className="text-xs font-bold">Rodada {room.round || '-'}</span>
-            <button onClick={() => { setRoom(null); setRoomCode(''); }} className="text-xs text-neutral-400">Sair</button>
+            <button onClick={handleLeave} className="text-xs text-neutral-400">Sair</button>
           </div>
 
           {room.status === 'lobby' && (
@@ -318,7 +435,10 @@ export default function App() {
               {room.players.map((p) => (
                 <div key={p.uid} className="bg-neutral-900 rounded-xl px-4 py-2.5 text-sm font-bold flex justify-between">
                   <span>{p.name}</span>
-                  {p.uid === room.hostId && <span className="text-yellow-400 text-xs">HOST</span>}
+                  <span className="flex gap-3">
+                    {p.uid === room.hostId && <span className="text-yellow-400 text-xs">HOST</span>}
+                    {isHost && p.uid !== user.uid && <button onClick={() => handleKick(p)} className="text-xs text-red-400">Remover</button>}
+                  </span>
                 </div>
               ))}
               {isHost && <button onClick={handleStartGame} className="w-full bg-yellow-400 text-black font-black py-4 rounded-2xl">Iniciar Partida</button>}
@@ -345,6 +465,10 @@ export default function App() {
                     Enviar ({selectedCardIds.length}/{blanksCount})
                   </button>
                 </div>
+              )}
+
+              {room.status === 'choosing' && (isJudge || hasSubmitted) && (
+                <p className="text-center text-sm text-neutral-400 font-bold">Aguardando os outros jogadores...</p>
               )}
 
               {room.status === 'judging' && shuffledSubmissions[room.revealIndex || 0] && (
@@ -380,6 +504,21 @@ export default function App() {
                   )}
                 </div>
               )}
+
+              <div className="bg-neutral-900 border border-neutral-800 rounded-3xl p-4 space-y-2">
+                <h2 className="text-xs font-black uppercase text-yellow-400">Placar (até {room.targetScore || 5})</h2>
+                {[...room.players].sort((a, b) => (b.score || 0) - (a.score || 0)).map((p) => (
+                  <div key={p.uid} className="flex items-center justify-between gap-2 text-sm font-bold">
+                    <span className="truncate">{p.name}{p.uid === user?.uid ? ' (você)' : ''}</span>
+                    <span className="flex items-center gap-3 shrink-0">
+                      {p.uid === room.judgeId && <span className="text-xs text-yellow-400">Juiz</span>}
+                      {room.status === 'choosing' && p.uid !== room.judgeId && <span className="text-xs text-neutral-400">{room.submissions?.[p.uid] ? 'Enviou' : 'Escolhendo'}</span>}
+                      {isHost && p.uid !== user.uid && <button onClick={() => handleKick(p)} className="text-xs text-red-400">Remover</button>}
+                      <span className="w-6 text-right text-yellow-400">{p.score || 0}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
             </>
           )}
         </>
