@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { initializeApp, getApps } from 'firebase/app';
 import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
 import { getFirestore, doc, setDoc, getDoc, onSnapshot } from 'firebase/firestore';
+import { DEFAULT_BLACK_CARDS, DEFAULT_WHITE_CARDS } from './data/cards';
 
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'jogo-clon';
 
@@ -36,38 +37,9 @@ if (isFirebaseEnabled) {
   db = getFirestore(firebaseApp);
 }
 
-const DEFAULT_BLACK_CARDS = [
-  'O verdadeiro motivo pelo qual fui expulso do velório do meu tio foi ____.',
-  'Se a CPI do nosso grupo de WhatsApp vazasse hoje no Fantástico, o primeiro a ser preso seria por causa de ____.',
-  'O que realmente impediu a paz mundial foi ____.',
-  'Descobri que meu pai tinha uma segunda família graças a ____.',
-  'Na leitura do testamento, minha avó deixou tudo para ____.',
-  'O segredo de um casamento feliz é ignorar completamente ____.',
-  'O médico olhou meu exame com cara de pena e disse: "Isso aqui só pode ser ____."',
-  'A última coisa que eu esperava encontrar no celular do meu ex falecido era ____.',
-  'Se Deus existe mesmo, Ele definitivamente não aprovou ____.',
-  'O combo perfeito para arruinar a própria reputação em uma noite é ____ e ____.',
-  'Na minha biografia, o capítulo proibido em 12 países se chamará: "Entre ____ e ____."',
-];
-
-const DEFAULT_WHITE_CARDS = [
-  'Vender o rim pra pagar dívida de jogo',
-  'O áudio vazado do padre no grupo do bairro',
-  'Um churrasco no velório com som alto',
-  'Trair o parceiro(a) com o(a) melhor amigo(a) no mesmo dia',
-  'Um exame de DNA dando negativo pro pai e pro filho',
-  'Chorando pelado no banheiro da firma',
-  'Fingir desmaio pra não pagar a conta do bar',
-  'Mandar nude no grupo da família e fingir que foi hacker',
-  'Levar golpe do urubu do PIX e ainda tentar recuperar no Tigrinho',
-  'Ser pego no flagra pela sogra no sofá da sala',
-  'Dar de cara com o próprio chefe na saída do motel',
-  'Trocar o nome da pessoa na hora H pelo nome do(a) ex',
-];
-
 function countBlanks(text) {
   if (!text) return 1;
-  const matches = text.match(/____/g);
+  const matches = text.match(/_{4,}/g);
   return matches ? matches.length : 1;
 }
 
